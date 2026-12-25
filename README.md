@@ -138,7 +138,9 @@ as they are on its disk, on a phone as the phone lists them.
 Saved onto a phone, a playlist is handed to the media library at once and
 counted again until the count settles, and the result says how many tracks
 the phone shows. With *Keep a backup* ticked, a playlist replaced or removed is
-kept beside it as `.bak`, on the phone and on this computer alike.
+kept beside it as `.bak`, on the phone and on this computer alike. On this
+computer a backup already there is never written over: the next one is named
+`.2.bak`, then `.3.bak`, so the earliest stays the playlist you started with.
 
 ## Formats
 

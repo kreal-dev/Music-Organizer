@@ -55,6 +55,22 @@ type App struct {
 
 	// lists holds the playlists the Playlists view has read.
 	lists playlists
+
+	// confirm and trash stand in for the system's dialog and its Trash in
+	// tests; left nil, the real ones are used.
+	confirm func(paths []string, onPhone bool) bool
+	trash   func(path string) error
+	// heard takes the events instead of the window, in tests.
+	heard func(name string, data ...interface{})
+}
+
+// emit tells the window something.
+func (a *App) emit(name string, data ...interface{}) {
+	if a.heard != nil {
+		a.heard(name, data...)
+		return
+	}
+	wr.EventsEmit(a.ctx, name, data...)
 }
 
 func NewApp() *App {
@@ -889,17 +905,25 @@ func selectTracks(lib *library.Library, opts LyricsOptions) []tags.Track {
 	return out
 }
 
-// DeleteResult is what deleting came to: the files that are gone, or nothing
-// at all because the user said no.
+// DeleteResult is what deleting came to: the files that are gone, the ones
+// that are still there and why, or nothing at all because the user said no.
 type DeleteResult struct {
-	Gone      []string `json:"gone"`
-	Cancelled bool     `json:"cancelled"`
+	Gone      []string        `json:"gone"`
+	Failed    []DeleteFailure `json:"failed"`
+	Cancelled bool            `json:"cancelled"`
+}
+
+// DeleteFailure is a file that could not be deleted, and the reason.
+type DeleteFailure struct {
+	Path   string `json:"path"`
+	Reason string `json:"reason"`
 }
 
 // DeleteUnreadable removes files the scan could not read — damaged downloads,
 // most often, that a player cannot play either. Only files the last scan
-// reported as unreadable can go this way, whatever the interface asks for,
-// and it returns the ones that are gone.
+// reported as unreadable can go this way, whatever the interface asks for.
+// On this computer they go to the Trash rather than for good; a phone has no
+// such place. It returns the ones that are gone and the ones that are not.
 func (a *App) DeleteUnreadable(paths []string) (DeleteResult, error) {
 	a.mu.Lock()
 	lib, phone := a.lib, a.phone
@@ -919,13 +943,18 @@ func (a *App) DeleteUnreadable(paths []string) (DeleteResult, error) {
 		}
 	}
 	if len(chosen) == 0 {
-		return DeleteResult{Gone: []string{}}, nil
+		return DeleteResult{Gone: []string{}, Failed: []DeleteFailure{}}, nil
 	}
-	if !a.confirmDelete(chosen, phone != nil) {
-		return DeleteResult{Gone: []string{}, Cancelled: true}, nil
+	confirm := a.confirm
+	if confirm == nil {
+		confirm = a.confirmDelete
+	}
+	if !confirm(chosen, phone != nil) {
+		return DeleteResult{Gone: []string{}, Failed: []DeleteFailure{}, Cancelled: true}, nil
 	}
 
 	var gone []string
+	var failed []DeleteFailure
 	if phone != nil {
 		ctx, cancel := context.WithTimeout(a.ctx, 5*time.Minute)
 		defer cancel()
@@ -933,12 +962,13 @@ func (a *App) DeleteUnreadable(paths []string) (DeleteResult, error) {
 		if gone, err = phone.Delete(ctx, chosen); err != nil {
 			return DeleteResult{}, err
 		}
+		failed = stillThere(chosen, gone, "it is still on the phone")
 	} else {
-		for _, path := range chosen {
-			if err := os.Remove(path); err == nil || errors.Is(err, os.ErrNotExist) {
-				gone = append(gone, path)
-			}
+		trash := a.trash
+		if trash == nil {
+			trash = moveToTrash
 		}
+		gone, failed = trashFiles(chosen, trash)
 	}
 
 	removed := map[string]bool{}
@@ -958,16 +988,53 @@ func (a *App) DeleteUnreadable(paths []string) (DeleteResult, error) {
 	if gone == nil {
 		gone = []string{}
 	}
-	return DeleteResult{Gone: gone}, nil
+	if failed == nil {
+		failed = []DeleteFailure{}
+	}
+	return DeleteResult{Gone: gone, Failed: failed}, nil
+}
+
+// trashFiles moves each file to the Trash and says which went and which did
+// not. A file that is not there any more counts as gone: that is what was
+// asked for.
+func trashFiles(paths []string, trash func(string) error) (gone []string, failed []DeleteFailure) {
+	for _, path := range paths {
+		if _, err := os.Lstat(path); errors.Is(err, os.ErrNotExist) {
+			gone = append(gone, path)
+			continue
+		}
+		if err := trash(path); err != nil {
+			failed = append(failed, DeleteFailure{Path: path, Reason: err.Error()})
+			continue
+		}
+		gone = append(gone, path)
+	}
+	return gone, failed
+}
+
+// stillThere lists the chosen files that are not among the gone, each with
+// the same reason: a phone says which files are left, not why.
+func stillThere(chosen, gone []string, reason string) []DeleteFailure {
+	removed := map[string]bool{}
+	for _, path := range gone {
+		removed[path] = true
+	}
+	var failed []DeleteFailure
+	for _, path := range chosen {
+		if !removed[path] {
+			failed = append(failed, DeleteFailure{Path: path, Reason: reason})
+		}
+	}
+	return failed
 }
 
 // confirmDelete asks once more, in a dialog of the system's own: the page's
 // confirm() shows nothing in the Mac's webview and answers no by itself, so a
 // button relying on it did nothing at all.
 func (a *App) confirmDelete(paths []string, onPhone bool) bool {
-	where := "from this computer"
+	where, after := "from this computer", "They go to "+trashName+"."
 	if onPhone {
-		where = "from the phone"
+		where, after = "from the phone", "This cannot be undone."
 	}
 	names := make([]string, 0, 12)
 	for i, path := range paths {
@@ -985,7 +1052,7 @@ func (a *App) confirmDelete(paths []string, onPhone bool) bool {
 	answer, err := wr.MessageDialog(a.ctx, wr.MessageDialogOptions{
 		Type:          wr.QuestionDialog,
 		Title:         fmt.Sprintf("Delete %d %s %s?", len(paths), noun, where),
-		Message:       "This cannot be undone.\n\n" + strings.Join(names, "\n"),
+		Message:       after + "\n\n" + strings.Join(names, "\n"),
 		Buttons:       []string{"Delete", "Cancel"},
 		DefaultButton: "Cancel",
 		CancelButton:  "Cancel",

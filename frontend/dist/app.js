@@ -1524,6 +1524,7 @@ function renderBroken() {
     text.append(el("div", "row-name", baseName(failure.path)),
       el("div", "row-sub path", failure.path),
       el("div", "row-sub", failure.reason));
+    if (failure.notDeleted) text.append(el("div", "row-sub not-deleted", `Could not be deleted: ${failure.notDeleted}`));
     row.append(box, text);
     list.append(row);
   }
@@ -1562,9 +1563,16 @@ $("broken-delete").addEventListener("click", async () => {
     const removed = new Set(gone);
     state.broken = state.broken.filter((f) => !removed.has(f.path));
     for (const path of gone) brokenTicked.delete(path);
+    // A file that stayed says why in its own row, where it remains ticked.
+    const failed = result.failed || [];
+    const why = new Map(failed.map((f) => [f.path, f.reason]));
+    for (const failure of state.broken) {
+      if (why.has(failure.path)) failure.notDeleted = why.get(failure.path);
+    }
     renderBroken();
     const left = chosen.length - gone.length;
-    toast(left ? `Deleted ${files(gone.length)}, ${left} could not be deleted` : `Deleted ${files(gone.length)}`, left > 0);
+    const first = failed.length ? `: ${failed[0].reason}` : "";
+    toast(left ? `Deleted ${files(gone.length)}, ${left} could not be deleted${first}` : `Deleted ${files(gone.length)}`, left > 0);
   } catch (err) {
     toast(String(err), true);
     updateBrokenButtons();

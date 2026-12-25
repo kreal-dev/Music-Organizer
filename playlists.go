@@ -338,7 +338,7 @@ func (a *App) SavePlaylists(request PlaylistSave) ([]PlaylistSaved, error) {
 	ctx := a.begin()
 	defer a.finishedPlaylists()
 
-	phase := func(text string) { wr.EventsEmit(a.ctx, "playlists:phase", text) }
+	phase := func(text string) { a.emit("playlists:phase", text) }
 
 	// Where the files go, and which files the tracks are looked up among.
 	var (
@@ -408,7 +408,7 @@ func (a *App) SavePlaylists(request PlaylistSave) ([]PlaylistSaved, error) {
 			err = phone.SetAside(ctx, from.path, request.Backup)
 		case from.where == "computer" && from.path != "" && filepath.IsAbs(from.path):
 			if request.Backup {
-				err = os.Rename(from.path, from.path+".bak")
+				err = setAside(from.path)
 			} else {
 				err = os.Remove(from.path)
 			}
@@ -419,7 +419,7 @@ func (a *App) SavePlaylists(request PlaylistSave) ([]PlaylistSaved, error) {
 		if err != nil {
 			retired.Error = err.Error()
 		}
-		wr.EventsEmit(a.ctx, "playlists:saved", retired)
+		a.emit("playlists:saved", retired)
 	}
 
 	results := []PlaylistSaved{}
@@ -468,25 +468,26 @@ func (a *App) SavePlaylists(request PlaylistSave) ([]PlaylistSaved, error) {
 			}
 		}
 		results = append(results, result)
-		wr.EventsEmit(a.ctx, "playlists:saved", result)
+		a.emit("playlists:saved", result)
 	}
 	return results, nil
 }
 
 // finishedPlaylists lets the next job start cleanly.
 func (a *App) finishedPlaylists() {
-	wr.EventsEmit(a.ctx, "playlists:phase", "")
+	a.emit("playlists:phase", "")
 }
 
 // writeKeepingOld writes a file in one piece. With backup, a different file
-// already there is kept beside it as .bak.
+// already there is kept beside it as .bak — and a backup made earlier stays
+// what it is, the new one taking the next free name.
 func writeKeepingOld(file string, data []byte, backup bool) error {
 	if old, err := os.ReadFile(file); err == nil {
 		if bytes.Equal(old, data) {
 			return nil
 		}
 		if backup {
-			if err := os.WriteFile(file+".bak", old, 0o644); err != nil {
+			if err := keepCopy(file, old); err != nil {
 				return fmt.Errorf("could not keep the old playlist: %w", err)
 			}
 		}
@@ -500,4 +501,64 @@ func writeKeepingOld(file string, data []byte, backup bool) error {
 		return err
 	}
 	return nil
+}
+
+// How many backups of one playlist are looked through for a free name before
+// giving up; nobody has that many, so reaching it means something is wrong.
+const backupLimit = 10000
+
+// backupName is the n-th name a backup of file can have: Mix.m3u.bak first,
+// then Mix.m3u.2.bak, Mix.m3u.3.bak and so on. Every one ends in .bak, which
+// no player and no scan here reads.
+func backupName(file string, n int) string {
+	if n <= 1 {
+		return file + ".bak"
+	}
+	return fmt.Sprintf("%s.%d.bak", file, n)
+}
+
+// keepCopy writes old, the contents of file, to the first backup name that
+// is free. It never writes over a backup: the earliest one is the closest to
+// what the user started with. A backup that already holds exactly this is
+// enough, so saving the same change twice does not pile copies up.
+func keepCopy(file string, old []byte) error {
+	for n := 1; n <= backupLimit; n++ {
+		name := backupName(file, n)
+		out, err := os.OpenFile(name, os.O_WRONLY|os.O_CREATE|os.O_EXCL, 0o644)
+		if errors.Is(err, os.ErrExist) {
+			if kept, err := os.ReadFile(name); err == nil && bytes.Equal(kept, old) {
+				return nil
+			}
+			continue
+		}
+		if err != nil {
+			return err
+		}
+		if _, err := out.Write(old); err != nil {
+			out.Close()
+			os.Remove(name)
+			return err
+		}
+		if err := out.Close(); err != nil {
+			os.Remove(name)
+			return err
+		}
+		return nil
+	}
+	return fmt.Errorf("too many backups of %s", filepath.Base(file))
+}
+
+// setAside renames a playlist to the first backup name that is free, so it
+// stops being a playlist without taking the place of an earlier backup.
+func setAside(file string) error {
+	for n := 1; n <= backupLimit; n++ {
+		name := backupName(file, n)
+		if _, err := os.Lstat(name); err == nil {
+			continue
+		} else if !errors.Is(err, os.ErrNotExist) {
+			return err
+		}
+		return os.Rename(file, name)
+	}
+	return fmt.Errorf("too many backups of %s", filepath.Base(file))
 }
